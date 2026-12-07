@@ -13,7 +13,6 @@ export const KIND_HEADER = "x-opencode-agy-kind"
 export const SESSION_HEADER = "x-opencode-session-id"
 /** Provider options set by the plugin's `context` hook. */
 export const AGENT_OPTION = "agyAgent"
-export const INSTRUCTIONS_OPTION = "agyInstructions"
 
 export class AgyLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3"
@@ -74,7 +73,6 @@ export class AgyLanguageModel implements LanguageModelV3 {
             agent: text(settings[AGENT_OPTION]),
             model: this.modelId,
             effort: text(settings.effort),
-            instructions: text(settings[INSTRUCTIONS_OPTION]) ?? "",
             prompt: options.prompt,
             signal,
             emit: (part) => {

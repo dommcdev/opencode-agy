@@ -6,13 +6,13 @@
 // session history. opencode's own system prompt and tools are never sent to agy.
 //
 // - One `agy acp` process serves the whole plugin instance; each opencode session maps to one ACP session.
-// - agy runs with a private home, so ~/.gemini settings, rules, skills, hooks and MCP servers don't apply.
+// - agy uses the user's normal ~/.gemini setup (rules, skills, settings), like any editor's ACP integration.
+//   opencode's MCP servers are handed to agy through ACP's standard `mcpServers` session parameter.
 // - opencode's history stays the source of truth. agy only receives input it has not seen.
 
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { tmpdir } from "node:os"
 import { AcpError, AcpProcess, type PermissionRequest, type SessionUpdate } from "./agy/acp.ts"
-import * as Home from "./agy/home.ts"
 import * as Convert from "./convert.ts"
 import * as Fingerprint from "./sync/fingerprint.ts"
 
@@ -28,8 +28,6 @@ export interface Request {
   readonly agent: string | undefined
   readonly model: string
   readonly effort: string | undefined
-  /** The user's own instruction files (AGENTS.md and configured instructions), appended to agy's prompt. */
-  readonly instructions: string
   readonly prompt: LanguageModelV3Prompt
   readonly emit: (part: LanguageModelV3StreamPart) => void
   readonly signal: AbortSignal
@@ -49,7 +47,18 @@ interface SessionRecord {
   acpID: string
   // Fingerprints of the opencode history this ACP session has seen
   history: string[]
+  // agy compacted this session for an opencode compaction, so opencode's rewritten history is not a change.
+  compacted?: boolean
 }
+
+/** An MCP server in ACP's `session/new` format. */
+export type McpServer =
+  | { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }
+  | { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> }
+
+// agy's question tool. Without a client form UI, agy prints the question in its reply, ends the turn, and takes the
+// user's next message as the answer.
+const QUESTION_TOOL = "ask_question"
 
 type TurnEvent =
   | { type: "update"; update: SessionUpdate }
@@ -67,13 +76,14 @@ interface Live {
   acpID: string
   sessionID?: string
   agent?: string
-  instructionsHash: string
   model?: string
   effort?: string
   mode?: string
   turn?: Turn
   title?: string
   used?: number
+  // Tool calls already shown in opencode. A question answered in a later turn must not be shown again.
+  readonly shown: Set<string>
   unsubscribe: () => void
 }
 
@@ -95,6 +105,8 @@ export interface Options {
   readonly storage: Storage
   readonly executable: () => string | undefined
   readonly ask: Ask
+  /** opencode's enabled MCP servers, passed to agy with each session. */
+  readonly mcpServers?: () => McpServer[]
   readonly env?: NodeJS.ProcessEnv
   readonly log?: (message: string) => void
 }
@@ -105,7 +117,8 @@ export class Runtime {
   private readonly entries = new Map<string, Entry>()
   // ACP session id → live session, for permission prompts
   private readonly byACP = new Map<string, Live>()
-  private home?: string
+  // Whether the running agy accepts HTTP MCP servers (`--process-per-session`)
+  private http = false
 
   constructor(private readonly options: Options) {}
 
@@ -120,14 +133,15 @@ export class Runtime {
         throw new Error(
           "Antigravity CLI (agy) is not installed. Install it from https://antigravity.google/docs/install, then run `agy` once to sign in.",
         )
-      this.home ??= Home.prepare(this.options.env)
       const env = { ...(this.options.env ?? process.env) }
       // Credential variables would silently switch agy away from the user's Google sign-in.
       for (const name of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS"])
         delete env[name]
+      // agy only accepts HTTP MCP servers from the client when each session has its own worker process.
+      const http = (this.options.mcpServers?.() ?? []).some((server) => "type" in server)
       const agy = new AcpProcess({
         executable,
-        args: ["acp", "--gemini-dir", this.home],
+        args: http ? ["acp", "--process-per-session"] : ["acp"],
         cwd: this.options.directory,
         env,
         permission: (request) => this.permission(request),
@@ -139,12 +153,21 @@ export class Runtime {
         throw error
       }
       agy.exited.then(() => this.onExit(agy))
+      this.http = Boolean(agy.initialize?.agentCapabilities?.mcpCapabilities?.http)
       this.process = agy
       return agy
     })().finally(() => {
       this.starting = undefined
     })
     return this.starting
+  }
+
+  private mcpServers(): McpServer[] {
+    const servers = this.options.mcpServers?.() ?? []
+    if (this.http) return servers
+    const skipped = servers.filter((server) => "type" in server).map((server) => server.name)
+    if (skipped.length) this.options.log?.(`HTTP MCP servers need an agy restart to load: ${skipped.join(", ")}`)
+    return servers.filter((server) => !("type" in server))
   }
 
   private onExit(agy: AcpProcess) {
@@ -215,13 +238,52 @@ export class Runtime {
   async run(request: Request) {
     if (request.kind !== "primary" || !request.sessionID) return this.once(request)
     const entry = this.entry(request.sessionID)
+    await this.locked(entry, () => this.primary(entry, request))
+  }
+
+  /**
+   * Compacts the agy session behind an opencode session with agy's own `/compact`, so an opencode compaction doesn't
+   * send the whole conversation to a separate request. Returns agy's summary, or undefined when there is no agy
+   * session to compact.
+   */
+  async compact(input: { sessionID: string; agent?: string; model: string; effort?: string; signal?: AbortSignal }) {
+    const entry = this.entry(input.sessionID)
+    return this.locked(entry, async () => {
+      entry.record ??= await this.loadRecord(input.sessionID)
+      const record = entry.record
+      if (!record) return undefined
+      const live = await this.ensureLive(entry, { ...input, agent: input.agent, effort: input.effort })
+      if (live.acpID !== record.acpID) return undefined
+      if (live.turn && !live.turn.ended) await this.cancelTurn(live)
+      let summary = ""
+      this.startTurn(live, [{ type: "text", text: "/compact" }])
+      await this.readTurn(live, {
+        kind: "compaction",
+        sessionID: input.sessionID,
+        agent: input.agent,
+        model: input.model,
+        effort: input.effort,
+        prompt: [],
+        signal: input.signal ?? new AbortController().signal,
+        emit: (part) => {
+          if (part.type === "text-delta") summary += part.delta
+        },
+      })
+      entry.record = { ...record, compacted: true }
+      await this.options.storage.set(`sessions/${input.sessionID}`, entry.record).catch(() => {})
+      this.options.log?.(`agy ${live.acpID} compacted (${summary.length} chars of summary)`)
+      return summary.trim() || "Antigravity compacted the earlier conversation into its own summary."
+    })
+  }
+
+  private async locked<T>(entry: Entry, task: () => Promise<T>): Promise<T> {
     const previous = entry.lock
     let release!: () => void
     entry.lock = new Promise<void>((resolve) => (release = resolve))
     await previous
     try {
       if (entry.idle) clearTimeout(entry.idle)
-      await this.primary(entry, request)
+      return await task()
     } finally {
       this.armIdle(entry)
       release()
@@ -293,6 +355,12 @@ export class Runtime {
    */
   private unseen(prompt: LanguageModelV3Prompt, groups: Fingerprint.Group[], record: SessionRecord | undefined) {
     if (!record || record.history.length === 0) return undefined
+    // After a compaction agy ran itself, opencode's summary replaces the history agy already holds. Only the
+    // trailing user input is new.
+    if (record.compacted) {
+      const last = groups.at(-1)
+      return last && last.role === "user" ? last.start : prompt.length
+    }
     let matched = 0
     while (matched < record.history.length && matched < groups.length && record.history[matched] === groups[matched]!.hash)
       matched++
@@ -340,19 +408,12 @@ export class Runtime {
     await this.readTurn(live, request)
   }
 
-  private async ensureLive(entry: Entry, request: Request): Promise<Live> {
+  private async ensureLive(entry: Entry, request: Pick<Request, "sessionID" | "agent" | "model" | "effort">): Promise<Live> {
     const agy = await this.agy()
-    const instructionsHash = Fingerprint.hash(request.instructions)
-    // New instructions need the session reopened; resume keeps agy's history.
-    if (entry.live && entry.live.instructionsHash !== instructionsHash) await this.closeLive(entry)
     let live = entry.live
     if (!live) {
-      const created: Live = { acpID: "", instructionsHash, unsubscribe: () => {} }
-      const params = {
-        cwd: this.options.directory,
-        mcpServers: [],
-        ...(request.instructions ? { _meta: { antigravity: { systemPrompt: { append: request.instructions } } } } : {}),
-      }
+      const created: Live = { acpID: "", shown: new Set(), unsubscribe: () => {} }
+      const params = { cwd: this.options.directory, mcpServers: this.mcpServers() }
       const resumeID = entry.record?.acpID
       if (resumeID) {
         // Route updates before agy sends any for the resumed session.
@@ -383,7 +444,7 @@ export class Runtime {
     return live
   }
 
-  private async configure(agy: AcpProcess, live: Live, request: Request) {
+  private async configure(agy: AcpProcess, live: Live, request: Pick<Request, "agent" | "model" | "effort">) {
     if (live.model !== request.model) {
       await agy.request("session/set_config_option", { sessionId: live.acpID, configId: "model", value: request.model })
       live.model = request.model
@@ -465,9 +526,10 @@ export class Runtime {
     }
     const toolCall = (update: SessionUpdate) => {
       const id = update.toolCallId as string
-      if (!id || tools.has(id)) return
+      if (!id || tools.has(id) || live.shown.has(id)) return
       const name = toolName(update)
       tools.set(id, { name, done: false })
+      live.shown.add(id)
       close()
       emit({
         type: "tool-call",
@@ -493,8 +555,19 @@ export class Runtime {
       } as LanguageModelV3StreamPart)
     }
     // Every shown call needs a result, or opencode would treat it as still pending.
+    // A question stays open in agy: the user's next message answers it.
     const settle = (status: string) => {
-      for (const [id, tool] of tools) if (!tool.done) toolResult({ sessionUpdate: "tool_call_update", toolCallId: id, status, title: tool.name })
+      for (const [id, tool] of tools) {
+        if (tool.done) continue
+        const asking = tool.name === QUESTION_TOOL && status === "unfinished"
+        toolResult({
+          sessionUpdate: "tool_call_update",
+          toolCallId: id,
+          status: asking ? "pending" : status === "unfinished" ? "cancelled" : status,
+          title: tool.name,
+          ...(asking ? { rawOutput: "Waiting for your answer. Reply with your choice." } : {}),
+        })
+      }
     }
     const usage = (final?: any) => {
       const output = final?.usage?.outputTokens ?? 0
@@ -542,7 +615,7 @@ export class Runtime {
           settle("cancelled")
           return
         }
-        settle(event.error ? "failed" : "cancelled")
+        settle(event.error ? "failed" : "unfinished")
         if (event.error) throw toError(event.error)
         this.options.log?.(`agy ${live.acpID} turn usage: ${JSON.stringify(event.result?.usage ?? {})}`)
         const stop = event.result?.stopReason
@@ -563,7 +636,7 @@ export class Runtime {
   private async once(request: Request) {
     const agy = await this.agy()
     const created = await agy.request("session/new", { cwd: this.options.directory, mcpServers: [] })
-    const live: Live = { acpID: created.sessionId, instructionsHash: "", unsubscribe: () => {} }
+    const live: Live = { acpID: created.sessionId, shown: new Set(), unsubscribe: () => {} }
     const entry: Entry = { lock: Promise.resolve(), titleWaiters: [] }
     live.unsubscribe = agy.subscribe(live.acpID, (update) => this.onUpdate(entry, live, update))
     try {

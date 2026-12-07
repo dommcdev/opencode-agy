@@ -16,7 +16,7 @@ const runtime = new Runtime({
   ask: async () => true,
   log: (m) => logs.push(m),
 })
-const lm = new AgyLanguageModel("gemini-3.8-flash", runtime)
+const lm = new AgyLanguageModel("gemini-4-hydrogen", runtime)
 
 async function step(session: string, prompt: LanguageModelV3Prompt, abortAfterMs?: number) {
   const controller = new AbortController()
@@ -24,7 +24,7 @@ async function step(session: string, prompt: LanguageModelV3Prompt, abortAfterMs
   const { stream } = await lm.doStream({
     prompt,
     headers: { [KIND_HEADER]: "primary", [SESSION_HEADER]: session },
-    providerOptions: { agy: { effort: "low", agyAgent: "build", agyInstructions: "" } },
+    providerOptions: { agy: { effort: "low", agyAgent: "build" } },
     abortSignal: controller.signal,
   } as any)
   const reply: LanguageModelV3Message = { role: "assistant", content: [] }

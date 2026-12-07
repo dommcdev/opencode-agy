@@ -10,7 +10,7 @@ between agy and Google.
 
 ## Install
 
-1. Install Antigravity CLI and sign in once by running `agy` (or `agy acp --login`).
+1. Install Antigravity CLI 1.5.25 or later (`agy update`) and sign in once by running `agy` (or `agy acp --login`).
 2. Add the plugin to your OpenCode config (`~/.config/opencode/opencode.json` or a project's `opencode.json`):
 
    ```jsonc
@@ -34,75 +34,99 @@ Each OpenCode session maps to one ACP session in one long-lived `agy acp` proces
   behaviour, exactly as in the terminal. Its tool calls (`read_file`, `run_command`, `edit_file`, …) show up in
   OpenCode as tool parts that agy ran itself.
 - **OpenCode is the client.** It shows replies and thinking, keeps the history, and answers agy's permission prompts.
+- **Your setup is shared, through agy's own mechanisms.**
+  - Rules: agy reads `~/.gemini/GEMINI.md` or `~/.gemini/AGENTS.md`, and the workspace's `AGENTS.md`, `GEMINI.md`
+    and `.agents/rules/`. Symlink your global OpenCode `AGENTS.md` to `~/.gemini/GEMINI.md` to use it in both tools.
+  - Skills: agy loads `~/.agents/skills`, `~/.gemini/config/skills` and the workspace's `.agents/skills`. They appear
+    as `/` commands and the model can use them on its own.
+  - MCP servers: your enabled OpenCode MCP servers (local and remote) are handed to agy with each session through
+    ACP's standard `mcpServers` parameter, the way Zed passes its servers. agy starts and calls them itself. Remote
+    servers need agy's per-session worker processes (`agy acp --process-per-session`), which the plugin turns on
+    when you have any.
 - **OpenCode answers agy's permission prompts.** When agy asks, for example before running a command or touching
   files outside the workspace, the plugin evaluates OpenCode's own permission rules (actions `shell`, `edit`, `read`,
   `webfetch` and `websearch`). Those rules prompt you when they say `ask`. Like every ACP client, agy's defaults let
   it read and edit files inside the workspace without asking. OpenCode's Plan agent switches agy to its plan mode.
-- **Isolated config.** agy runs with a private home (`~/.local/share/opencode-agy/gemini`), so your `~/.gemini`
-  settings, global rules, skills, hooks and MCP servers don't apply. This is the same idea as Claude Agent ignoring
-  `~/.claude`. Your OpenCode instruction files (AGENTS.md and `instructions`) are appended to agy's prompt instead.
+- **Questions work like in any ACP chat.** When agy asks a multiple-choice question, it lists the options in its
+  reply and ends the turn. The tool part shows as waiting, and your next message is the answer, so no tool call fails
+  and nothing is resent.
 - **History stays in OpenCode.** agy only receives input it hasn't seen. A normal turn sends just the new message, and
   OpenCode's per-request `<system-reminder>`s (Plan mode, for example) don't count as history changes. If
   the history changes under it (edit, undo, or a switch from another provider), agy starts a new session that gets the
-  kept conversation once, inside a `<conversation-checkpoint>`, because agy can't rewind or fork. A plugin or server
+  kept conversation once, inside a `<conversation-checkpoint>`, because agy can't rewind. A plugin or server
   restart resumes the same agy session with `session/resume`.
+- **Compaction runs in agy.** OpenCode's `/compact` runs agy's own `/compact` in the same agy session, so the
+  conversation is not sent to a separate summary request and agy's prompt cache carries on. agy also compacts on its
+  own before its context fills.
 - **Titles come from agy.** agy already titles every conversation, so OpenCode reuses that title instead of spending
   a model request on one.
 - **No double retries.** agy retries failed requests itself, so OpenCode's retry is off for this provider.
 
-## Why not the Claude Agent design?
+## Terms of service
 
-OpenCode's Claude Agent turns off Claude Code's tools and gives Claude OpenCode's tools and prompt instead. The first
-version of this plugin did the same for agy: a custom agent with `tools: []`, OpenCode's tools over MCP, and
-OpenCode's system prompt. It worked in isolation. In real OpenCode, though, every request failed with
-`RESOURCE_EXHAUSTED (429)`.
+Section 6 of the [Antigravity terms](https://antigravity.google/terms) (revised December 2026) and the
+[FAQ](https://antigravity.google/docs/faq#can-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-account)
+draw the line this plugin follows.
 
-The cause turned out to be one string from OpenCode v2's system prompt, `tools.opencode.session_move` (from the Code
-Mode catalog). When it appears in a system prompt, Google's gateway rejects the request:
+**Prohibited:**
+- using Antigravity credentials (such as OAuth tokens) directly in third-party software outside the official
+  runtime;
+- modifying or bypassing the runtime, or repurposing the Antigravity harness as a raw model proxy for an external
+  agent loop or inference backend;
+- sharing, pooling or reselling entitlements across users.
 
-- It fails on every model, including Claude through agy.
-- It fails in a plain `agy acp` with your normal `~/.gemini` home and the default agent.
-- `hello`, `tools.opencode`, other `tools.opencode.*` names, and even the same string inside a user message all pass.
+**Permitted:** running the unmodified harness through its supported interfaces. That includes wrapping it in a
+third-party UI via ACP, calling it as a tool or subagent, headless use, and configuring it through custom agents, MCP
+servers, skills, rules, hooks, plugins or supported prompt extensions.
 
-That looks like a deliberate fingerprint of OpenCode's harness, which fits the
+How this plugin stays on the permitted side:
+
+- It runs the user's own, unmodified `agy` through the documented `agy acp` server and only uses documented flags
+  (`acp`, `--process-per-session`).
+- It never reads agy's tokens, calls Google endpoints, spoofs user agents or disables telemetry. It identifies itself
+  honestly as `opencode` (`clientInfo`).
+- agy keeps its own harness: its system prompt, tools and agent loop. OpenCode's system prompt, Code Mode catalog and
+  tool definitions are never sent. Extra tools only reach agy as MCP servers, a configuration mechanism the terms
+  list as permitted.
+- It's for one user on their own machine. There is no account rotation, no shared server, and no quota scraping.
+  (Google asked t3code to remove usage-limit reporting in November 2026.)
+
+### Why not the Claude Agent design?
+
+OpenCode's Claude Agent turns off Claude Code's tools and gives Claude OpenCode's tools, prompt and agent loop instead.
+Done with agy, that is the "raw model proxy for an external agent loop" that Section 6 prohibits.
+
+The first version of this plugin did it anyway: a custom agent with `tools: []`, OpenCode's tools over MCP, and
+OpenCode's system prompt. In real OpenCode, every request failed with `RESOURCE_EXHAUSTED (429)`. The cause was one
+string from OpenCode v2's system prompt, `tools.opencode.session_move`. In a system prompt, Google's gateway rejects
+it on every model, even in a plain `agy acp` with the default agent, while the same string in a user message passes.
+That looks like a deliberate fingerprint of OpenCode's harness, matching the
 [reported bans](https://discuss.ai.google.dev/t/antigravity-account-disabled-violation-of-terms-of-service-requesting-support/123014)
-of accounts that used OpenCode with Antigravity quota. Working around it would mean disguising OpenCode's prompt,
-which is exactly the kind of thing that gets accounts banned. So this plugin never sends OpenCode's harness prompt or
-tools; agy runs as agy.
+of accounts that used OpenCode with Antigravity quota.
 
-## Ban safety
+## Usage
 
-- It only uses the documented `agy acp` server, with the user's own `agy` and sign-in.
-- It identifies honestly as `opencode` (`clientInfo`). agy 1.5.1 and later offer every model to every ACP client, so
-  nothing needs to pretend to be Zed.
-- It never reads agy's tokens, calls Google endpoints, or spoofs user agents.
-- It doesn't send OpenCode's system prompt, Code Mode catalog or tool definitions.
-- It doesn't disable telemetry or change anything else about how agy talks to Google.
+These checks were run on Gemini 4 Hydrogen (Low), using agy's own per-turn token reports:
 
-## Usage parity
-
-These checks were run on Gemini 3.8 Flash (Low), using agy's own per-turn token reports:
-
-| Test | Plain `agy acp` | Through OpenCode |
-| --- | --- | --- |
-| One-call prompt ("Reply with just: hi"), input tokens | 9,018 / 9,020 | 9,030 / 9,034 |
-| Follow-up turn in the same session | new message only | new message only (56–78 chars sent) |
-| Session title | free (agy) | free (agy's title is reused; no title request) |
-
-The +14 tokens is the appended AGENTS.md (916 characters). Plain agy reads the same text from `~/.gemini/GEMINI.md`.
-Multi-turn sessions keep one agy session alive, so agy's prompt caching works as in the terminal. `agy -p /usage`
-stayed at 99% of the five-hour Gemini window through all of development and testing.
+| Test | Result |
+| --- | --- |
+| Follow-up turn in the same session | new message only (28–143 chars sent), about 10k of 12k input tokens read from cache |
+| Question, then answer | 2 turns, no failed or repeated tool calls |
+| OpenCode compaction | one `/compact` turn in the same agy session (12k cached input); the next turn still knows earlier facts |
+| Session title | free (agy's title is reused; no title request) |
 
 ## Limitations
 
-- OpenCode's own tools (subagents, todo, skills, MCP servers, Code Mode) aren't available to agy models. agy uses its
-  own equivalents.
-- agy's multiple-choice questions arrive as permission prompts that OpenCode can't display. They are cancelled, and
-  the model asks in its reply instead.
+- OpenCode's built-in tools (subagents, todo, the question form, Code Mode, automations, the in-app browser) aren't
+  available to agy models. agy uses its own equivalents (subagents, `update_steps`, `ask_question`, `/schedule`,
+  `/browser`). Automations you set up in OpenCode still work, because they send prompts to the session.
+- Remote MCP servers that sign in through OpenCode's OAuth don't get OpenCode's tokens. Add them to agy directly with
+  `agy mcp add`, so agy signs in itself.
+- agy's `/compact` summary isn't exposed over ACP, so OpenCode's history keeps a short placeholder. agy keeps the full
+  summary, but if you switch the session to another provider after compacting, that model only sees the placeholder.
 - Editing or undoing earlier messages costs one resend of the kept conversation, since agy can't rewind.
 - OpenCode permission rules can't restrict agy's edits inside the workspace, because agy doesn't ask for those.
-- Compaction and other side requests run in a throwaway agy session. OpenCode's system prompt is not sent there
-  either.
+- Other side requests (`generate`) run in a throwaway agy session. OpenCode's system prompt is not sent there either.
 - After changing the plugin's code, run `opencode service restart`. The background server caches loaded modules.
 
 ## Configuration
@@ -110,17 +134,17 @@ stayed at 99% of the five-hour Gemini window through all of development and test
 | Variable | Purpose |
 | --- | --- |
 | `OPENCODE_AGY_PATH` | Path to `agy` (defaults to `agy` on `PATH`) |
-| `OPENCODE_AGY_HOME` | Private Antigravity home (defaults to `$XDG_DATA_HOME/opencode-agy/gemini`) |
 | `OPENCODE_AGY_DEBUG` | Log what each turn sends and agy's token usage |
 | `OPENCODE_AGY_DUMP` | Directory to dump each request OpenCode makes, for debugging |
 
 ## Tests
 
-These run against your real `agy`, on Gemini 3.8 Flash (Low):
+These run against your real `agy`, on Gemini 4 Hydrogen (Low):
 
 ```sh
-bun test/drive.ts   # tool calls, permissions, continue path
-bun test/sync.ts    # interrupt, edit/undo, switching from another model
+bun test/drive.ts      # tool calls, permissions, continue path
+bun test/sync.ts       # interrupt, edit/undo, switching from another model
+bun test/features.ts   # MCP passthrough, questions, compaction (HTTP_MCP=1 adds a remote server)
 ```
 
 ## License

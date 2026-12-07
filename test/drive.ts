@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { AgyLanguageModel, KIND_HEADER, SESSION_HEADER } from "../src/model.ts"
 import { Runtime } from "../src/runtime.ts"
 
-const model = process.argv[2] ?? "gemini-3.8-flash"
+const model = process.argv[2] ?? "gemini-4-hydrogen"
 const effort = process.argv[3] ?? "low"
 const dir = process.env.DRIVE_DIR ?? "/tmp/opencode-agy-drive"
 mkdirSync(dir, { recursive: true })
@@ -35,7 +35,7 @@ async function turn(text: string) {
   const { stream } = await lm.doStream({
     prompt,
     headers: { [KIND_HEADER]: "primary", [SESSION_HEADER]: session },
-    providerOptions: { agy: { effort, agyAgent: "build", agyInstructions: "Always answer in English." } },
+    providerOptions: { agy: { effort, agyAgent: "build" } },
   } as any)
   const assistant: LanguageModelV3Message = { role: "assistant", content: [] }
   let said = ""

@@ -5,15 +5,13 @@
 import type { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"
 import { delimiter, join } from "node:path"
-import { AGENT_OPTION, AgyLanguageModel, INSTRUCTIONS_OPTION, KIND_HEADER } from "./model.ts"
-import { PROVIDER_ID, Runtime } from "./runtime.ts"
+import { AGENT_OPTION, AgyLanguageModel, KIND_HEADER } from "./model.ts"
+import { PROVIDER_ID, Runtime, type McpServer } from "./runtime.ts"
 
 const PACKAGE = "opencode-agy"
 const METHOD_ID = "agy-login"
 const CATALOG_KEY = "catalog"
 const DEFAULT_CONTEXT = 1_048_576
-// The user's own instruction files: AGENTS.md and `instructions` from opencode config.
-const USER_INSTRUCTIONS = new Set(["core/instructions"])
 
 interface CatalogModel {
   id: string
@@ -53,21 +51,34 @@ function toModel(model: CatalogModel): any {
   }
 }
 
-function userInstructions(system: ReadonlyArray<{ text: string; metadata?: any }>) {
-  const texts: string[] = []
-  for (const part of system) {
-    const sources = part.metadata?.experimental?.instructions
-    if (!Array.isArray(sources)) continue
-    for (const source of sources) if (USER_INSTRUCTIONS.has(source?.key) && source.text) texts.push(source.text)
+// opencode's MCP server config in ACP's format. agy starts these servers itself, as it does for Zed's.
+export function toAcpServers(servers: ReadonlyArray<readonly [string, any]>): McpServer[] {
+  const pairs = (record: Record<string, string> | undefined) =>
+    Object.entries(record ?? {}).map(([name, value]) => ({ name, value: String(value) }))
+  const result: McpServer[] = []
+  for (const [name, config] of servers) {
+    if (!config || config.disabled) continue
+    if (config.type === "local" && Array.isArray(config.command) && config.command.length > 0) {
+      const [command, ...args] = config.command as string[]
+      result.push({ name, command: command!, args, env: pairs(config.environment) })
+    }
+    if (config.type === "remote" && typeof config.url === "string")
+      result.push({ type: "http", name, url: config.url, headers: pairs(config.headers) })
   }
-  return texts.join("\n\n")
+  return result
 }
 
 const plugin: Plugin.Plugin = {
   id: "opencode-agy",
   async setup(ctx) {
     const log = (message: string) => console.error(`[opencode-agy] ${message}`)
+    // The latest resolved MCP config. The transform only reads it.
+    let mcp: McpServer[] = []
+    await ctx.mcp.transform((editor) => {
+      mcp = toAcpServers(editor.list())
+    })
     const runtime = new Runtime({
+      mcpServers: () => mcp,
       directory: ctx.location.directory,
       storage: { get: (key) => ctx.storage.get(key), set: (key, value) => ctx.storage.set(key, value) },
       executable: () => findAgy(),
@@ -133,7 +144,27 @@ const plugin: Plugin.Plugin = {
         // agy chooses its own output budget.
         delete event.options.maxTokens
         event.options[AGENT_OPTION] = event.agent
-        event.options[INSTRUCTIONS_OPTION] = userInstructions(event.system)
+      },
+      { providerID: PROVIDER_ID },
+    )
+
+    // agy compacts its own context with `/compact`. Using it means a compaction doesn't send the whole conversation
+    // to a separate request, and the agy session (and its prompt cache) carries on.
+    await ctx.session.hook(
+      "compaction",
+      async (event) => {
+        const summary = await runtime
+          .compact({
+            sessionID: event.sessionID,
+            agent: event.agent,
+            model: event.model.id,
+            effort: typeof event.options.effort === "string" ? event.options.effort : undefined,
+          })
+          .catch((error) => {
+            log(`agy compaction failed: ${error}`)
+            return undefined
+          })
+        if (summary) event.result = { summary }
       },
       { providerID: PROVIDER_ID },
     )
