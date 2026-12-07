@@ -1,6 +1,6 @@
 // opencode-agy: use Google's Antigravity CLI (`agy`) as an opencode provider. opencode runs the user's own `agy`
 // through its official Agent Client Protocol server (`agy acp`), the way Zed, JetBrains and t3code do. It never reads
-// agy's credentials, never talks to Google itself, and never sends opencode's own harness prompt or tools to agy.
+// agy's credentials, never talks to Google itself, and never sends opencode's harness prompt to agy.
 
 import type { Plugin } from "@opencode/plugin"
 import { existsSync } from "node:fs"

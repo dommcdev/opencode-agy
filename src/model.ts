@@ -58,7 +58,11 @@ export class AgyLanguageModel implements LanguageModelV3 {
       mkdirSync(process.env.OPENCODE_AGY_DUMP, { recursive: true })
       writeFileSync(
         `${process.env.OPENCODE_AGY_DUMP}/${Date.now()}-${kind ?? "unknown"}.json`,
-        JSON.stringify({ model: this.modelId, kind, headers, prompt: options.prompt, providerOptions: options.providerOptions }, null, 1),
+        JSON.stringify(
+          { model: this.modelId, kind, headers, prompt: options.prompt, providerOptions: options.providerOptions, tools: options.tools },
+          null,
+          1,
+        ),
       )
     }
     let cancelled = false
@@ -73,6 +77,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
             agent: text(settings[AGENT_OPTION]),
             model: this.modelId,
             effort: text(settings.effort),
+            tools: options.tools,
             prompt: options.prompt,
             signal,
             emit: (part) => {

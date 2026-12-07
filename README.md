@@ -40,9 +40,19 @@ Each OpenCode session maps to one ACP session in one long-lived `agy acp` proces
   - Skills: agy loads `~/.agents/skills`, `~/.gemini/config/skills` and the workspace's `.agents/skills`. They appear
     as `/` commands and the model can use them on its own.
   - MCP servers: your enabled OpenCode MCP servers (local and remote) are handed to agy with each session through
-    ACP's standard `mcpServers` parameter, the way Zed passes its servers. agy starts and calls them itself. Remote
-    servers need agy's per-session worker processes (`agy acp --process-per-session`), which the plugin turns on
-    when you have any.
+    ACP's standard `mcpServers` parameter, the way Zed passes its servers. agy starts and calls them itself.
+- **OpenCode's own tools reach agy over MCP, the way t3code gives agy its tools.** The plugin serves OpenCode's
+  tools that agy has no equivalent for, such as `question` (OpenCode's question form) and `subagent` (OpenCode's
+  subagents, on any model), plus tools from other OpenCode plugins. It serves them as an `opencode` MCP server on
+  localhost, passed to agy in `mcpServers` with a per-process secret. agy decides when to call one. The call shows
+  up in OpenCode as a normal tool call, and OpenCode runs it with its own permissions and UI. Then the result goes
+  back to agy, and the same agy turn carries on.
+  - Not offered: tools agy already has (`read`, `write`, `edit`, `glob`, `grep`, `shell`, `webfetch`, `websearch`,
+    `skill`, todo), and Code Mode's `execute` (see [Terms of service](#terms-of-service)).
+  - agy gives an MCP call 3 minutes. If OpenCode's tool takes longer, for example a question you haven't answered
+    yet, agy is told the result will follow. It ends its turn, and the result arrives as the next prompt.
+  - HTTP MCP servers need agy's per-session worker processes (`agy acp --process-per-session`, a documented flag),
+    so each OpenCode session gets its own agy worker.
 - **OpenCode answers agy's permission prompts.** When agy asks, for example before running a command or touching
   files outside the workspace, the plugin evaluates OpenCode's own permission rules (actions `shell`, `edit`, `read`,
   `webfetch` and `websearch`). Those rules prompt you when they say `ask`. Like every ACP client, agy's defaults let
@@ -81,13 +91,18 @@ servers, skills, rules, hooks, plugins or supported prompt extensions.
 
 How this plugin stays on the permitted side:
 
-- It runs the user's own, unmodified `agy` through the documented `agy acp` server and only uses documented flags
-  (`acp`, `--process-per-session`).
+- It runs the user's own, unmodified `agy` through the documented `agy acp` server, and only uses documented flags
+  (`acp`, `--process-per-session`) and capabilities agy advertises.
 - It never reads agy's tokens, calls Google endpoints, spoofs user agents or disables telemetry. It identifies itself
   honestly as `opencode` (`clientInfo`).
-- agy keeps its own harness: its system prompt, tools and agent loop. OpenCode's system prompt, Code Mode catalog and
-  tool definitions are never sent. Extra tools only reach agy as MCP servers, a configuration mechanism the terms
-  list as permitted.
+- agy keeps its own harness: its system prompt, tools and agent loop. OpenCode's system prompt and Code Mode catalog
+  are never sent. OpenCode's own tools only reach agy as an extra MCP server next to agy's built-in tools, the
+  pattern t3code uses for its tools (Google DeepMind said t3code's `delegate_task` is permitted). agy chooses when
+  to call them; OpenCode doesn't drive agy's loop.
+- Code Mode's `execute` is never offered. Its catalog is part of OpenCode's harness, the thing Google's gateway
+  rejects (see below), and rewording it to get past that check would be disguising OpenCode's harness.
+- The only prompt addition is one sentence saying where the `opencode` tools run, sent through the
+  `systemPrompt.append` extension that agy advertises in `initialize`.
 - It's for one user on their own machine. There is no account rotation, no shared server, and no quota scraping.
   (Google asked t3code to remove usage-limit reporting in November 2026.)
 
@@ -117,9 +132,11 @@ These checks were run on Gemini 4 Hydrogen (Low), using agy's own per-turn token
 
 ## Limitations
 
-- OpenCode's built-in tools (subagents, todo, the question form, Code Mode, automations, the in-app browser) aren't
-  available to agy models. agy uses its own equivalents (subagents, `update_steps`, `ask_question`, `/schedule`,
-  `/browser`). Automations you set up in OpenCode still work, because they send prompts to the session.
+- Code Mode isn't available to agy models, so neither are the tools that only exist inside it (automations, the
+  in-app browser, session and worktree tools). agy has its own `/schedule` and `/browser`. Automations you set up
+  in OpenCode still work, because they send prompts to the session.
+- agy reads the `opencode` server's tool list when a session starts, so tools added later reach agy in its next
+  session.
 - Remote MCP servers that sign in through OpenCode's OAuth don't get OpenCode's tokens. Add them to agy directly with
   `agy mcp add`, so agy signs in itself.
 - agy's `/compact` summary isn't exposed over ACP, so OpenCode's history keeps a short placeholder. agy keeps the full
@@ -135,6 +152,7 @@ These checks were run on Gemini 4 Hydrogen (Low), using agy's own per-turn token
 | --- | --- |
 | `OPENCODE_AGY_PATH` | Path to `agy` (defaults to `agy` on `PATH`) |
 | `OPENCODE_AGY_DEBUG` | Log what each turn sends and agy's token usage |
+| `OPENCODE_AGY_DEFER_MS` | How long an OpenCode tool call can run before agy is told its result will follow (default 170000) |
 | `OPENCODE_AGY_DUMP` | Directory to dump each request OpenCode makes, for debugging |
 
 ## Tests
@@ -145,6 +163,7 @@ These run against your real `agy`, on Gemini 4 Hydrogen (Low):
 bun test/drive.ts      # tool calls, permissions, continue path
 bun test/sync.ts       # interrupt, edit/undo, switching from another model
 bun test/features.ts   # MCP passthrough, questions, compaction (HTTP_MCP=1 adds a remote server)
+bun test/bridge.ts     # OpenCode tools over MCP: same-turn results and late results
 ```
 
 ## License

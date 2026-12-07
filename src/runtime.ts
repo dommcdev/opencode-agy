@@ -3,7 +3,7 @@
 // agy stays the agent: its own system prompt, tools, slash commands and model behaviour, exactly as in the terminal
 // or in the editors Google supports (Zed, JetBrains, t3code). opencode is the client: it shows agy's replies,
 // thinking and tool calls, answers agy's permission prompts through opencode's own permission rules, and keeps the
-// session history. opencode's own system prompt and tools are never sent to agy.
+// session history. opencode's system prompt is never sent; its own tools agy lacks are offered over MCP (bridge.ts).
 //
 // - One `agy acp` process serves the whole plugin instance; each opencode session maps to one ACP session.
 // - agy uses the user's normal ~/.gemini setup (rules, skills, settings), like any editor's ACP integration.
@@ -12,7 +12,9 @@
 
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { tmpdir } from "node:os"
+import { randomBytes } from "node:crypto"
 import { AcpError, AcpProcess, type PermissionRequest, type SessionUpdate } from "./agy/acp.ts"
+import * as Bridge from "./bridge.ts"
 import * as Convert from "./convert.ts"
 import * as Fingerprint from "./sync/fingerprint.ts"
 
@@ -28,6 +30,8 @@ export interface Request {
   readonly agent: string | undefined
   readonly model: string
   readonly effort: string | undefined
+  /** The tools opencode offers the model. Its own tools (not agy's equivalents) are offered to agy over MCP. */
+  readonly tools?: ReadonlyArray<{ type: string; name: string }>
   readonly prompt: LanguageModelV3Prompt
   readonly emit: (part: LanguageModelV3StreamPart) => void
   readonly signal: AbortSignal
@@ -60,8 +64,25 @@ export type McpServer =
 // user's next message as the answer.
 const QUESTION_TOOL = "ask_question"
 
+// Just under agy's default 3-minute limit for an MCP tool call
+const deferMs = () => Number(process.env.OPENCODE_AGY_DEFER_MS ?? 170_000)
+const DEFERRED =
+  "OpenCode is still running this tool (for example, the user hasn't answered yet). Its result will arrive as the " +
+  "next message. End your turn now, without more tool calls or text."
+
+/** agy called one of opencode's tools through the bridge; opencode runs it, and `resolve` answers agy. */
+interface ToolCall {
+  readonly id: string
+  readonly name: string
+  readonly input: unknown
+  readonly resolve: (result: Bridge.CallResult) => void
+  // agy was told the result comes later; it then reaches agy as a new prompt
+  deferred?: boolean
+}
+
 type TurnEvent =
   | { type: "update"; update: SessionUpdate }
+  | { type: "call"; call: ToolCall }
   | { type: "abort" }
   | { type: "end"; result?: any; error?: unknown }
 
@@ -84,6 +105,8 @@ interface Live {
   used?: number
   // Tool calls already shown in opencode. A question answered in a later turn must not be shown again.
   readonly shown: Set<string>
+  // opencode tool calls handed to opencode. agy's turn stays open until opencode sends their results.
+  readonly calls: Map<string, ToolCall>
   unsubscribe: () => void
 }
 
@@ -93,6 +116,10 @@ interface Entry {
   live?: Live
   idle?: ReturnType<typeof setTimeout>
   readonly titleWaiters: Array<(title: string) => void>
+  // The opencode tools offered to agy, from opencode's latest request
+  tools: Bridge.Tool[]
+  // The bridge URL token of this session
+  token?: string
 }
 
 export interface Storage {
@@ -107,6 +134,8 @@ export interface Options {
   readonly ask: Ask
   /** opencode's enabled MCP servers, passed to agy with each session. */
   readonly mcpServers?: () => McpServer[]
+  /** Offer opencode's own tools to agy over MCP (default true). */
+  readonly bridge?: boolean
   readonly env?: NodeJS.ProcessEnv
   readonly log?: (message: string) => void
 }
@@ -119,8 +148,11 @@ export class Runtime {
   private readonly byACP = new Map<string, Live>()
   // Whether the running agy accepts HTTP MCP servers (`--process-per-session`)
   private http = false
+  private readonly bridge?: Bridge.Bridge
 
-  constructor(private readonly options: Options) {}
+  constructor(private readonly options: Options) {
+    if (options.bridge !== false) this.bridge = new Bridge.Bridge(options.log)
+  }
 
   // ---------------------------------------------------------------- process
 
@@ -137,8 +169,10 @@ export class Runtime {
       // Credential variables would silently switch agy away from the user's Google sign-in.
       for (const name of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS"])
         delete env[name]
-      // agy only accepts HTTP MCP servers from the client when each session has its own worker process.
-      const http = (this.options.mcpServers?.() ?? []).some((server) => "type" in server)
+      // agy only accepts HTTP MCP servers from the client when each session has its own worker process. The bridge
+      // to opencode's tools is one.
+      const http = Boolean(this.bridge) || (this.options.mcpServers?.() ?? []).some((server) => "type" in server)
+      await this.bridge?.start()
       const agy = new AcpProcess({
         executable,
         args: http ? ["acp", "--process-per-session"] : ["acp"],
@@ -162,12 +196,43 @@ export class Runtime {
     return this.starting
   }
 
-  private mcpServers(): McpServer[] {
-    const servers = this.options.mcpServers?.() ?? []
+  /** The user's MCP servers, plus the bridge to opencode's own tools for an opencode session. */
+  private mcpServers(entry?: Entry): McpServer[] {
+    const servers = (this.options.mcpServers?.() ?? []).filter((server) => server.name !== Bridge.SERVER_NAME)
+    if (entry && this.bridge && entry.tools.length > 0) {
+      entry.token ??= randomBytes(12).toString("hex")
+      servers.unshift(this.bridge.register(entry.token, { tools: () => entry.tools, call: (name, input) => this.callTool(entry, name, input) }))
+    }
     if (this.http) return servers
     const skipped = servers.filter((server) => "type" in server).map((server) => server.name)
     if (skipped.length) this.options.log?.(`HTTP MCP servers need an agy restart to load: ${skipped.join(", ")}`)
     return servers.filter((server) => !("type" in server))
+  }
+
+  /** agy called one of opencode's tools. The live turn hands it to opencode and waits for the result. */
+  private callTool(entry: Entry, name: string, input: unknown) {
+    const turn = entry.live?.turn
+    if (!turn || turn.ended)
+      return Promise.resolve<Bridge.CallResult>({ content: [{ type: "text", text: "No turn is running." }], isError: true })
+    return new Promise<Bridge.CallResult>((resolve) => {
+      // agy gives an MCP call 3 minutes. A tool that takes longer, such as a question the user hasn't answered yet,
+      // answers agy that the result comes later; opencode's result then reaches agy as the next prompt.
+      const timer = setTimeout(() => {
+        call.deferred = true
+        resolve({ content: [{ type: "text", text: DEFERRED }] })
+      }, deferMs())
+      timer.unref?.()
+      const call: ToolCall = {
+        id: `agy_call_${randomBytes(8).toString("hex")}`,
+        name,
+        input,
+        resolve: (result) => {
+          clearTimeout(timer)
+          resolve(result)
+        },
+      }
+      this.push(turn, { type: "call", call })
+    })
   }
 
   private onExit(agy: AcpProcess) {
@@ -191,6 +256,8 @@ export class Runtime {
     // so they are cancelled and the model asks in its reply instead.
     if (request.toolCall?.toolCallId?.startsWith("interaction_")) return undefined
     if (!live?.sessionID) return reject?.optionId
+    // opencode's own tools go through opencode's permission rules when opencode runs them.
+    if (String((request.toolCall as any)?.name ?? "").startsWith(Bridge.AGY_PREFIX)) return allow?.optionId
     const ask = permissionFor(request.toolCall, this.options.directory)
     try {
       const allowed = await this.options.ask({ sessionID: live.sessionID, agent: live.agent, ...ask })
@@ -309,12 +376,13 @@ export class Runtime {
       await this.closeLive(entry).catch(() => {})
     }
     this.process?.kill()
+    this.bridge?.close()
   }
 
   private entry(sessionID: string) {
     let entry = this.entries.get(sessionID)
     if (!entry) {
-      entry = { lock: Promise.resolve(), titleWaiters: [] }
+      entry = { lock: Promise.resolve(), titleWaiters: [], tools: [] }
       this.entries.set(sessionID, entry)
     }
     return entry
@@ -322,6 +390,8 @@ export class Runtime {
 
   private armIdle(entry: Entry) {
     if (entry.idle) clearTimeout(entry.idle)
+    // A turn waiting on an opencode tool (such as a question the user hasn't answered) stays open.
+    if (entry.live?.calls.size) return
     entry.idle = setTimeout(() => {
       entry.idle = undefined
       void this.closeLive(entry)
@@ -329,7 +399,14 @@ export class Runtime {
     entry.idle.unref?.()
   }
 
+  /** Answers agy's open opencode tool calls without a result, such as when the user moves on or the turn ends. */
+  private dropCalls(live: Live, reason: string) {
+    for (const call of live.calls.values()) call.resolve({ content: [{ type: "text", text: reason }], isError: true })
+    live.calls.clear()
+  }
+
   private dispose(entry: Entry, live: Live) {
+    this.dropCalls(live, "The session was closed.")
     live.unsubscribe()
     this.byACP.delete(live.acpID)
     if (entry.live === live) entry.live = undefined
@@ -384,7 +461,9 @@ export class Runtime {
   private async primary(entry: Entry, request: Request) {
     const sessionID = request.sessionID!
     entry.record ??= await this.loadRecord(sessionID)
+    entry.tools = Bridge.offered(request.tools)
     const groups = Fingerprint.groups(request.prompt)
+    if (await this.resumeCalls(entry, request, groups)) return
     let start = this.unseen(request.prompt, groups, entry.record)
     if (start === undefined) {
       // agy cannot rewind or fork a conversation, so a changed history starts a new session that receives the kept
@@ -408,12 +487,46 @@ export class Runtime {
     await this.readTurn(live, request)
   }
 
+  /**
+   * opencode ran the tools agy called and sends their results: answer agy, and keep reading the same agy turn. Returns
+   * false when the request is something else (the user moved on), after answering agy's open calls.
+   */
+  private async resumeCalls(entry: Entry, request: Request, groups: Fingerprint.Group[]) {
+    const live = entry.live
+    if (!live || live.calls.size === 0) return false
+    const results = new Map<string, any>()
+    for (const message of request.prompt)
+      if (message.role === "tool")
+        for (const part of message.content) if (part.type === "tool-result") results.set(part.toolCallId, part.output)
+    for (const [id, call] of live.calls) {
+      const output = results.get(id)
+      if (output) call.resolve(Bridge.toCallResult(output))
+    }
+    const answered = [...live.calls].every(([id, call]) => results.has(id) && !call.deferred)
+    this.dropCalls(live, "The user interrupted this tool call.")
+    const continuing = answered && groups.at(-1)?.role === "tool" && live.turn && !live.turn.ended
+    if (!continuing) return false
+    this.options.log?.(`${request.sessionID} → agy ${live.acpID}: tool results, continuing the turn`)
+    live.agent = request.agent
+    entry.record = { acpID: live.acpID, history: groups.map((group) => group.hash) }
+    await this.options.storage.set(`sessions/${request.sessionID}`, entry.record).catch(() => {})
+    await this.readTurn(live, request)
+    return true
+  }
+
   private async ensureLive(entry: Entry, request: Pick<Request, "sessionID" | "agent" | "model" | "effort">): Promise<Live> {
     const agy = await this.agy()
     let live = entry.live
     if (!live) {
-      const created: Live = { acpID: "", shown: new Set(), unsubscribe: () => {} }
-      const params = { cwd: this.options.directory, mcpServers: this.mcpServers() }
+      const created: Live = { acpID: "", shown: new Set(), calls: new Map(), unsubscribe: () => {} }
+      const mcpServers = this.mcpServers(entry)
+      const bridged = mcpServers.some((server) => server.name === Bridge.SERVER_NAME)
+      const params = {
+        cwd: this.options.directory,
+        mcpServers,
+        // agy advertises this prompt extension in `initialize` (`_meta.antigravity.systemPrompt.append`).
+        ...(bridged ? { _meta: { antigravity: { systemPrompt: { append: bridgeNote(entry.tools) } } } } : {}),
+      }
       const resumeID = entry.record?.acpID
       if (resumeID) {
         // Route updates before agy sends any for the resumed session.
@@ -528,6 +641,11 @@ export class Runtime {
       const id = update.toolCallId as string
       if (!id || tools.has(id) || live.shown.has(id)) return
       const name = toolName(update)
+      // Calls to opencode's own tools show up as opencode's tool calls instead.
+      if (name.startsWith(Bridge.AGY_PREFIX)) {
+        live.shown.add(id)
+        return
+      }
       tools.set(id, { name, done: false })
       live.shown.add(id)
       close()
@@ -610,11 +728,22 @@ export class Runtime {
           continue
         }
         close()
+        if (event.type === "call") {
+          // opencode runs the tool in its own loop and sends the result with its next request, which resumes this
+          // agy turn (resumeCalls). The step ends here; agy's turn stays open.
+          const call = event.call
+          live.calls.set(call.id, call)
+          emit({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: JSON.stringify(call.input ?? {}), providerMetadata: meta })
+          settle("running")
+          emit({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(), providerMetadata: meta })
+          return
+        }
         if (event.type === "abort") {
           await this.cancelTurn(live)
           settle("cancelled")
           return
         }
+        this.dropCalls(live, "The turn ended.")
         settle(event.error ? "failed" : "unfinished")
         if (event.error) throw toError(event.error)
         this.options.log?.(`agy ${live.acpID} turn usage: ${JSON.stringify(event.result?.usage ?? {})}`)
@@ -636,8 +765,8 @@ export class Runtime {
   private async once(request: Request) {
     const agy = await this.agy()
     const created = await agy.request("session/new", { cwd: this.options.directory, mcpServers: [] })
-    const live: Live = { acpID: created.sessionId, shown: new Set(), unsubscribe: () => {} }
-    const entry: Entry = { lock: Promise.resolve(), titleWaiters: [] }
+    const live: Live = { acpID: created.sessionId, shown: new Set(), calls: new Map(), unsubscribe: () => {} }
+    const entry: Entry = { lock: Promise.resolve(), titleWaiters: [], tools: [] }
     live.unsubscribe = agy.subscribe(live.acpID, (update) => this.onUpdate(entry, live, update))
     try {
       await this.configure(agy, live, request)
@@ -658,6 +787,15 @@ const RETRY_NOTICE = /^\s*⚠ API error \(attempt \d+\)/
 function flatten(options: any[]): Array<{ value: string; name?: string }> {
   // Select options may be grouped
   return options.flatMap((option) => (Array.isArray(option?.options) ? flatten(option.options) : [option]))
+}
+
+// Appended to agy's system prompt when opencode's tools are offered, so agy knows where they run.
+function bridgeNote(tools: readonly Bridge.Tool[]) {
+  const names = new Set(tools.map((tool) => tool.name))
+  return [
+    `Tools from the \`${Bridge.SERVER_NAME}\` MCP server run in OpenCode, the app the user is chatting with you in.`,
+    ...(names.has("question") ? [`To ask the user a question, use its \`question\` tool rather than ask_question.`] : []),
+  ].join(" ")
 }
 
 function toolName(update: SessionUpdate) {
