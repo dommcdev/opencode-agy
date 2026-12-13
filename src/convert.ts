@@ -107,3 +107,25 @@ export function catchUp(prompt: LanguageModelV3Prompt, start: number): ContentBl
   blocks.push(...messages(missed.slice(end), false))
   return merge(blocks)
 }
+
+/** Flattens a prompt (including system instructions) into plain text for OpenCode's side-request fallback model. */
+export function plainText(prompt: LanguageModelV3Prompt): string {
+  const sections: string[] = []
+  for (const message of prompt) {
+    if (message.role === "system") {
+      if (message.content.trim()) sections.push(message.content.trim())
+      continue
+    }
+    const parts: string[] = []
+    for (const part of message.content as any[]) {
+      if (part.type === "text" && part.text) parts.push(part.text)
+      else if (part.type === "file") parts.push(`[attachment: ${part.filename ?? part.mediaType ?? "file"}]`)
+      else if (part.type === "tool-call") parts.push(`[tool-call ${part.toolName}: ${JSON.stringify(part.input)}]`)
+      else if (part.type === "tool-result") parts.push(`[tool-result ${part.toolName}: ${outputText(part.output)}]`)
+    }
+    const body = parts.join("\n").trim()
+    if (!body) continue
+    sections.push(prompt.length > 2 ? `<${message.role}>\n${body}\n</${message.role}>` : body)
+  }
+  return sections.join("\n\n").trim()
+}

@@ -5,7 +5,7 @@
 // thinking and tool calls, answers agy's permission prompts through opencode's own permission rules, and keeps the
 // session history. opencode's system prompt is never sent; its own tools agy lacks are offered over MCP (bridge.ts).
 //
-// - One `agy acp` process serves the whole plugin instance; each opencode session maps to one ACP session.
+// - One `agy acp` process serves active sessions of the plugin instance, and stops when idle.
 // - agy uses the user's normal ~/.gemini setup (rules, skills, settings), like any editor's ACP integration.
 //   opencode's MCP servers are handed to agy through ACP's standard `mcpServers` session parameter.
 // - opencode's history stays the source of truth. agy only receives input it has not seen.
@@ -132,10 +132,14 @@ export interface Options {
   readonly storage: Storage
   readonly executable: () => string | undefined
   readonly ask: Ask
+  /** Handles non-primary side requests (title/summary/compaction fallback) without using agy. */
+  readonly sideRequest?: (input: { readonly kind: Kind | undefined; readonly prompt: string; readonly signal: AbortSignal }) => Promise<string | undefined>
   /** opencode's enabled MCP servers, passed to agy with each session. */
   readonly mcpServers?: () => McpServer[]
   /** Offer opencode's own tools to agy over MCP (default true). */
   readonly bridge?: boolean
+  /** How long a session stays live without requests before closing (default 10 minutes). */
+  readonly idleMs?: number
   readonly env?: NodeJS.ProcessEnv
   readonly log?: (message: string) => void
 }
@@ -143,6 +147,8 @@ export interface Options {
 export class Runtime {
   private process?: AcpProcess
   private starting?: Promise<AcpProcess>
+  // Active agy work (probes, primary turns, compactions) keeping the process alive
+  private busy = 0
   private readonly entries = new Map<string, Entry>()
   // ACP session id → live session, for permission prompts
   private readonly byACP = new Map<string, Live>()
@@ -247,6 +253,16 @@ export class Runtime {
     }
   }
 
+  private releaseIfIdle() {
+    if (this.busy > 0 || this.starting) return
+    for (const entry of this.entries.values()) if (entry.live) return
+    const agy = this.process
+    if (!agy) return
+    this.process = undefined
+    this.options.log?.("stopping idle agy acp")
+    agy.kill()
+  }
+
   // agy asks before edits and commands. opencode's permission rules decide, and prompt the user when they say "ask".
   private async permission(request: PermissionRequest): Promise<string | undefined> {
     const live = this.byACP.get(request.sessionId)
@@ -273,30 +289,36 @@ export class Runtime {
 
   /** Lists the account's models and thinking levels. Only reads session options; no prompt is sent. */
   async probe() {
-    const agy = await this.agy()
-    const created = await agy.request("session/new", { cwd: tmpdir(), mcpServers: [] })
-    const sessionId = created.sessionId
-    let size: number | undefined
-    const unsubscribe = agy.subscribe(sessionId, (update) => {
-      if (update.sessionUpdate === "usage_update" && typeof update.size === "number") size = update.size
-    })
+    this.busy++
     try {
-      const modelOption = (created.configOptions ?? []).find((option: any) => option.id === "model")
-      const models: Array<{ id: string; name: string; efforts: string[]; context?: number }> = []
-      for (const choice of flatten(modelOption?.options ?? [])) {
-        const changed = await agy.request("session/set_config_option", { sessionId, configId: "model", value: choice.value })
-        const thought = (changed?.configOptions ?? []).find((option: any) => option.id === "thought_level")
-        models.push({
-          id: choice.value,
-          name: choice.name ?? choice.value,
-          efforts: flatten(thought?.options ?? []).map((option) => option.value),
-          context: size,
-        })
+      const agy = await this.agy()
+      const created = await agy.request("session/new", { cwd: tmpdir(), mcpServers: [] })
+      const sessionId = created.sessionId
+      let size: number | undefined
+      const unsubscribe = agy.subscribe(sessionId, (update) => {
+        if (update.sessionUpdate === "usage_update" && typeof update.size === "number") size = update.size
+      })
+      try {
+        const modelOption = (created.configOptions ?? []).find((option: any) => option.id === "model")
+        const models: Array<{ id: string; name: string; efforts: string[]; context?: number }> = []
+        for (const choice of flatten(modelOption?.options ?? [])) {
+          const changed = await agy.request("session/set_config_option", { sessionId, configId: "model", value: choice.value })
+          const thought = (changed?.configOptions ?? []).find((option: any) => option.id === "thought_level")
+          models.push({
+            id: choice.value,
+            name: choice.name ?? choice.value,
+            efforts: flatten(thought?.options ?? []).map((option) => option.value),
+            context: size,
+          })
+        }
+        return { version: agy.version, tier: created._meta?.antigravity?.tier?.name as string | undefined, models }
+      } finally {
+        unsubscribe()
+        await agy.request("session/close", { sessionId }).catch(() => {})
       }
-      return { version: agy.version, tier: created._meta?.antigravity?.tier?.name as string | undefined, models }
     } finally {
-      unsubscribe()
-      await agy.request("session/close", { sessionId }).catch(() => {})
+      this.busy--
+      this.releaseIfIdle()
     }
   }
 
@@ -305,7 +327,13 @@ export class Runtime {
   async run(request: Request) {
     if (request.kind !== "primary" || !request.sessionID) return this.once(request)
     const entry = this.entry(request.sessionID)
-    await this.locked(entry, () => this.primary(entry, request))
+    this.busy++
+    try {
+      await this.locked(entry, () => this.primary(entry, request))
+    } finally {
+      this.busy--
+      this.releaseIfIdle()
+    }
   }
 
   /**
@@ -315,32 +343,38 @@ export class Runtime {
    */
   async compact(input: { sessionID: string; agent?: string; model: string; effort?: string; signal?: AbortSignal }) {
     const entry = this.entry(input.sessionID)
-    return this.locked(entry, async () => {
-      entry.record ??= await this.loadRecord(input.sessionID)
-      const record = entry.record
-      if (!record) return undefined
-      const live = await this.ensureLive(entry, { ...input, agent: input.agent, effort: input.effort })
-      if (live.acpID !== record.acpID) return undefined
-      if (live.turn && !live.turn.ended) await this.cancelTurn(live)
-      let summary = ""
-      this.startTurn(live, [{ type: "text", text: "/compact" }])
-      await this.readTurn(live, {
-        kind: "compaction",
-        sessionID: input.sessionID,
-        agent: input.agent,
-        model: input.model,
-        effort: input.effort,
-        prompt: [],
-        signal: input.signal ?? new AbortController().signal,
-        emit: (part) => {
-          if (part.type === "text-delta") summary += part.delta
-        },
+    this.busy++
+    try {
+      return await this.locked(entry, async () => {
+        entry.record ??= await this.loadRecord(input.sessionID)
+        const record = entry.record
+        if (!record) return undefined
+        const live = await this.ensureLive(entry, { ...input, agent: input.agent, effort: input.effort })
+        if (live.acpID !== record.acpID) return undefined
+        if (live.turn && !live.turn.ended) await this.cancelTurn(live)
+        let summary = ""
+        this.startTurn(live, [{ type: "text", text: "/compact" }])
+        await this.readTurn(live, {
+          kind: "compaction",
+          sessionID: input.sessionID,
+          agent: input.agent,
+          model: input.model,
+          effort: input.effort,
+          prompt: [],
+          signal: input.signal ?? new AbortController().signal,
+          emit: (part) => {
+            if (part.type === "text-delta") summary += part.delta
+          },
+        })
+        entry.record = { ...record, compacted: true }
+        await this.options.storage.set(`sessions/${input.sessionID}`, entry.record).catch(() => {})
+        this.options.log?.(`agy ${live.acpID} compacted (${summary.length} chars of summary)`)
+        return summary.trim() || "Antigravity compacted the earlier conversation into its own summary."
       })
-      entry.record = { ...record, compacted: true }
-      await this.options.storage.set(`sessions/${input.sessionID}`, entry.record).catch(() => {})
-      this.options.log?.(`agy ${live.acpID} compacted (${summary.length} chars of summary)`)
-      return summary.trim() || "Antigravity compacted the earlier conversation into its own summary."
-    })
+    } finally {
+      this.busy--
+      this.releaseIfIdle()
+    }
   }
 
   private async locked<T>(entry: Entry, task: () => Promise<T>): Promise<T> {
@@ -394,8 +428,8 @@ export class Runtime {
     if (entry.live?.calls.size) return
     entry.idle = setTimeout(() => {
       entry.idle = undefined
-      void this.closeLive(entry)
-    }, IDLE_MS)
+      void this.closeLive(entry).finally(() => this.releaseIfIdle())
+    }, this.options.idleMs ?? IDLE_MS)
     entry.idle.unref?.()
   }
 
@@ -761,24 +795,48 @@ export class Runtime {
     }
   }
 
-  /** Side requests (titles, summaries, compaction) run in a throwaway agy session. */
+  /**
+   * Side requests (titles, summaries, compaction fallbacks) never spawn or call agy. They are routed to OpenCode's
+   * default free model when available, falling back to static plain text.
+   */
   private async once(request: Request) {
-    const agy = await this.agy()
-    const created = await agy.request("session/new", { cwd: this.options.directory, mcpServers: [] })
-    const live: Live = { acpID: created.sessionId, shown: new Set(), calls: new Map(), unsubscribe: () => {} }
-    const entry: Entry = { lock: Promise.resolve(), titleWaiters: [], tools: [] }
-    live.unsubscribe = agy.subscribe(live.acpID, (update) => this.onUpdate(entry, live, update))
-    try {
-      await this.configure(agy, live, request)
-      // The task (title, summary) is in opencode's messages; opencode's harness system prompt is not sent.
-      const history = request.prompt.some((message) => message.role === "assistant" || message.role === "tool")
-      const content = history ? Convert.catchUp(request.prompt, 0) : Convert.messages(request.prompt, false)
-      this.startTurn(live, content.length ? content : [{ type: "text", text: "Continue." }])
-      await this.readTurn(live, request)
-    } finally {
-      live.unsubscribe()
-      await agy.request("session/close", { sessionId: live.acpID }).catch(() => {})
+    let text: string | undefined
+    if (this.options.sideRequest && !request.signal.aborted) {
+      const prompt = Convert.plainText(request.prompt)
+      if (prompt) {
+        text = await this.options.sideRequest({ kind: request.kind, prompt, signal: request.signal }).catch((error) => {
+          this.options.log?.(`side request (${request.kind ?? "unknown"}) failed, using fallback text: ${error}`)
+          return undefined
+        })
+      }
     }
+    if (request.signal.aborted) return
+    const output = text?.trim() || fallbackText(request.kind)
+    const id = `agy_side_${Date.now()}`
+    const emit = request.emit
+    emit({ type: "response-metadata", id, modelId: request.model })
+    emit({ type: "text-start", id })
+    emit({ type: "text-delta", id, delta: output })
+    emit({ type: "text-end", id })
+    emit({
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 0, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 0, text: 0, reasoning: 0 },
+      },
+    })
+  }
+}
+
+function fallbackText(kind: Kind | undefined) {
+  switch (kind) {
+    case "title":
+      return "Antigravity chat"
+    case "compaction":
+      return "Antigravity compacted the earlier conversation."
+    default:
+      return "Summary unavailable."
   }
 }
 

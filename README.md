@@ -28,7 +28,7 @@ The model list comes from your account, including Claude and GPT models when you
 
 ## How it works
 
-Each OpenCode session maps to one ACP session in one long-lived `agy acp` process.
+Each OpenCode session maps to one ACP session in an `agy acp` process that runs only while sessions are active and exits when idle (the next message restarts it and resumes via `session/resume`).
 
 - **agy is the agent.** It keeps its own system prompt, its built-in tools, its slash commands and its model
   behaviour, exactly as in the terminal. Its tool calls (`read_file`, `run_command`, `edit_file`, …) show up in
@@ -143,7 +143,7 @@ These checks were run on Gemini 4 Hydrogen (Low), using agy's own per-turn token
   summary, but if you switch the session to another provider after compacting, that model only sees the placeholder.
 - Editing or undoing earlier messages costs one resend of the kept conversation, since agy can't rewind.
 - OpenCode permission rules can't restrict agy's edits inside the workspace, because agy doesn't ask for those.
-- Other side requests (`generate`) run in a throwaway agy session. OpenCode's system prompt is not sent there either.
+- Side requests (`summary`, slow `title` fallbacks, or `compaction` fallbacks) never spawn or call `agy`. They route to OpenCode's default free model when available, falling back to static plain text. You can also assign `title`, `summary`, and `compaction` to any other model in your OpenCode `agents` config.
 - After changing the plugin's code, run `opencode service restart`. The background server caches loaded modules.
 
 ## Configuration

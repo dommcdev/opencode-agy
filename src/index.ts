@@ -11,6 +11,8 @@ import { PROVIDER_ID, Runtime, type McpServer } from "./runtime.ts"
 const PACKAGE = "opencode-agy"
 const METHOD_ID = "agy-login"
 const CATALOG_KEY = "catalog"
+const CATALOG_TTL_MS = 24 * 60 * 60_000
+const SIDE_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_CONTEXT = 1_048_576
 
 interface CatalogModel {
@@ -18,6 +20,39 @@ interface CatalogModel {
   name: string
   efforts: string[]
   context?: number
+}
+
+interface SavedCatalog {
+  models?: CatalogModel[]
+  updatedAt?: number
+}
+
+export interface FreeModelCandidate {
+  readonly id: string
+  readonly providerID: string
+  readonly type?: string
+  readonly enabled?: boolean
+  readonly status?: string
+  readonly cost?: ReadonlyArray<{ readonly input: number; readonly output: number }>
+}
+
+function isOpenCodeFreeChat(model: FreeModelCandidate | null | undefined): model is FreeModelCandidate {
+  if (!model || model.providerID !== "opencode") return false
+  if (model.enabled === false || model.status === "deprecated") return false
+  if (model.type && model.type !== "chat") return false
+  const cost = model.cost ?? []
+  return cost.length === 0 || cost.every((tier) => tier.input === 0 && tier.output === 0)
+}
+
+/** Picks OpenCode's default free chat model (never agy, never a paid provider), or undefined if none is enabled. */
+export function pickFreeModel<T extends FreeModelCandidate>(defaultModel: T | null | undefined, models: ReadonlyArray<T>): T | undefined {
+  if (isOpenCodeFreeChat(defaultModel)) return defaultModel
+  const free = models.filter((model) => isOpenCodeFreeChat(model))
+  return free.find((model) => model.status === "active") ?? free[0]
+}
+
+export function isCatalogFresh(updatedAt: number | undefined, now = Date.now()): boolean {
+  return typeof updatedAt === "number" && now - updatedAt < CATALOG_TTL_MS
 }
 
 function findAgy(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -77,11 +112,41 @@ const plugin: Plugin.Plugin = {
     await ctx.mcp.transform((editor) => {
       mcp = toAcpServers(editor.list())
     })
+    const sideRequest = async (input: { readonly kind: string | undefined; readonly prompt: string; readonly signal: AbortSignal }) => {
+      const location = { directory: ctx.location.directory }
+      const [defaultResult, listResult] = await Promise.all([
+        ctx.model.default({ location }).catch(() => undefined),
+        ctx.model.list({ location, types: ["chat"] }).catch(() => undefined),
+      ])
+      const free = pickFreeModel(defaultResult?.data, listResult?.data ?? [])
+      if (!free) return undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let done = () => {}
+      const abort = new Promise<undefined>((resolve) => {
+        if (input.signal.aborted) return resolve(undefined)
+        done = () => resolve(undefined)
+        input.signal.addEventListener("abort", done, { once: true })
+        timer = setTimeout(done, SIDE_REQUEST_TIMEOUT_MS)
+        timer.unref?.()
+      })
+      try {
+        const result = await Promise.race([
+          ctx.experimental.generate.text({ prompt: input.prompt, model: { providerID: free.providerID, id: free.id } }),
+          abort,
+        ])
+        return result?.text
+      } finally {
+        input.signal.removeEventListener("abort", done)
+        if (timer) clearTimeout(timer)
+      }
+    }
+
     const runtime = new Runtime({
       mcpServers: () => mcp,
       directory: ctx.location.directory,
       storage: { get: (key) => ctx.storage.get(key), set: (key, value) => ctx.storage.set(key, value) },
       executable: () => findAgy(),
+      sideRequest,
       // agy's permission prompts go through opencode's permission rules, which ask the user when needed.
       ask: (input) =>
         ctx.permission
@@ -100,7 +165,7 @@ const plugin: Plugin.Plugin = {
       log: process.env.OPENCODE_AGY_DEBUG ? log : undefined,
     })
 
-    const saved = (await ctx.storage.get(CATALOG_KEY).catch(() => undefined)) as { models?: CatalogModel[] } | undefined
+    const saved = (await ctx.storage.get(CATALOG_KEY).catch(() => undefined)) as SavedCatalog | undefined
     const catalog = { models: Array.isArray(saved?.models) ? saved.models : [] }
 
     await ctx.integration.transform((editor) => {
@@ -194,7 +259,8 @@ const plugin: Plugin.Plugin = {
       await ctx.integration.connection.status({ integrationID: PROVIDER_ID, connection, status }).catch(() => {})
     }
 
-    // Refresh the model list from the account. This only opens a session to read its options; it sends no prompt.
+    // Refresh the model list from the account when missing or stale. This only opens a session to read its options;
+    // it sends no prompt, and agy exits as soon as the probe finishes.
     void (async () => {
       if (!findAgy()) {
         await report({
@@ -204,14 +270,17 @@ const plugin: Plugin.Plugin = {
         })
         return
       }
+      if (catalog.models.length > 0 && isCatalogFresh(saved?.updatedAt)) {
+        await report(undefined)
+        return
+      }
       try {
         const probe = await runtime.probe()
         const models = probe.models.filter((model) => model.id)
-        if (JSON.stringify(models) !== JSON.stringify(catalog.models)) {
-          catalog.models = models
-          await ctx.storage.set(CATALOG_KEY, { models } as any)
-          await ctx.provider.reload()
-        }
+        const changed = JSON.stringify(models) !== JSON.stringify(catalog.models)
+        catalog.models = models
+        await ctx.storage.set(CATALOG_KEY, { models, updatedAt: Date.now() } as any)
+        if (changed) await ctx.provider.reload()
         await report(undefined)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
