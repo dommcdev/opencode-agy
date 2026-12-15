@@ -511,6 +511,8 @@ export class Runtime {
     if (live.turn && !live.turn.ended) await this.cancelTurn(live)
 
     let content = Convert.catchUp(request.prompt, start ?? 0)
+    // agy already holds its own summary, so opencode's checkpoint after a compaction is reduced to the user's message.
+    if (entry.record?.compacted && entry.record.acpID === live.acpID) content = Convert.unwrapCheckpoint(content)
     if (content.length === 0) content = [{ type: "text", text: "Continue." }]
     this.options.log?.(
       `${sessionID} → agy ${live.acpID}: ${start ? "continue" : "fresh"}, sending ${content.length} block(s), ${JSON.stringify(content).length} chars`,
@@ -724,9 +726,12 @@ export class Runtime {
     const usage = (final?: any) => {
       const output = final?.usage?.outputTokens ?? 0
       const reasoning = final?.usage?.thoughtTokens ?? 0
+      // opencode decides when to compact from input + cache + output + reasoning of the last step. agy's turn usage
+      // sums every model call in the turn (millions of cached tokens on a long turn), so it can't be reported as is.
+      // agy's `used` is the session's real context, which already includes this turn's output.
+      const input = live.used === undefined ? undefined : Math.max(0, live.used - output)
       return {
-        // agy reports the session's context use; opencode uses input tokens to decide when to compact.
-        inputTokens: { total: live.used, noCache: undefined, cacheRead: final?.usage?.cachedReadTokens, cacheWrite: undefined },
+        inputTokens: { total: input, noCache: input, cacheRead: undefined, cacheWrite: undefined },
         outputTokens: { total: output, text: Math.max(0, output - reasoning), reasoning },
       }
     }

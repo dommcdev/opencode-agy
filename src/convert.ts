@@ -88,6 +88,27 @@ function merge(blocks: ContentBlock[]) {
   return result
 }
 
+const CHECKPOINT = /<conversation-checkpoint>[\s\S]*?<\/conversation-checkpoint>\n?/
+const RECENT = /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/
+
+/**
+ * After agy compacted, opencode resends its own checkpoint (a placeholder summary and the recent messages). agy already
+ * holds its real summary, so only the user's messages after the last reply agy wrote are kept.
+ */
+export function unwrapCheckpoint(blocks: ContentBlock[]): ContentBlock[] {
+  return blocks.flatMap((block) => {
+    if (block.type !== "text" || !CHECKPOINT.test(block.text)) return [block]
+    const text = block.text.replace(CHECKPOINT, (checkpoint) => {
+      const recent = RECENT.exec(checkpoint)?.[1] ?? ""
+      const entries = recent.split(/^(?=\[[^\]\n]+\]: )/m)
+      const last = entries.findLastIndex((entry) => !entry.startsWith("[User]: "))
+      const user = entries.slice(last + 1).map((entry) => entry.slice("[User]: ".length).trim())
+      return user.length ? `${user.join("\n\n")}\n` : ""
+    })
+    return text.trim() ? [{ type: "text" as const, text }] : []
+  })
+}
+
 /**
  * What agy needs to continue from `start`: history it has not seen goes into one checkpoint block, and trailing user
  * input is sent as the new prompt.
