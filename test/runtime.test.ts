@@ -237,6 +237,78 @@ describe("model switches", () => {
     expect(sent).not.toContain("<assistant>\\nok")
     await runtime.close()
   })
+
+  test("after an agy compaction, turns another model answered still reach agy", async () => {
+    writeFileSync(logFile, "")
+    const store = new Map<string, any>()
+    const runtime = new Runtime({
+      directory: workdir,
+      storage: { get: async (k) => store.get(k), set: async (k, v) => void store.set(k, v) },
+      executable: () => fakeAgy,
+      ask: async () => true,
+      bridge: false,
+      env: { ...process.env, FAKE_AGY_LOG: logFile },
+    })
+    const headers = { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_compact_switch" }
+    const lm = new AgyLanguageModel("gemini-4-hydrogen", runtime)
+    await lm.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }], headers } as any)
+    await runtime.compact({ sessionID: "ses_compact_switch", model: "gemini-4-hydrogen" })
+
+    // opencode's history after the compaction, then a turn another provider answered
+    const checkpoint = [
+      "<conversation-checkpoint>",
+      "The following is a summary and serialized record of earlier conversation.",
+      "",
+      "<summary>\nplaceholder summary\n</summary>",
+      "",
+      "<recent-context>\n[User]: hi\n\n[Assistant]: ok\n\n[User]: pending question\n</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: checkpoint }] },
+      { role: "user", content: [{ type: "text", text: "what about claude" }] },
+      { role: "assistant", content: [{ type: "text", text: "claude says hi" }] },
+      { role: "user", content: [{ type: "text", text: "back to agy" }] },
+    ]
+    await lm.doGenerate({ prompt, headers } as any)
+
+    const events = readEvents() as any[]
+    expect(events.filter((e) => e.method === "session/new")).toHaveLength(1)
+    const sent = JSON.stringify(events.filter((e) => e.method === "session/prompt").at(-1).prompt)
+    for (const text of ["pending question", "what about claude", "claude says hi", "back to agy"]) expect(sent).toContain(text)
+    // agy holds its own summary
+    expect(sent).not.toContain("placeholder summary")
+    expect(sent).not.toContain("[Assistant]: ok")
+    await runtime.close()
+  })
+
+  test("after an agy compaction with no other model, only the user's input is sent", async () => {
+    writeFileSync(logFile, "")
+    const store = new Map<string, any>()
+    const runtime = new Runtime({
+      directory: workdir,
+      storage: { get: async (k) => store.get(k), set: async (k, v) => void store.set(k, v) },
+      executable: () => fakeAgy,
+      ask: async () => true,
+      bridge: false,
+      env: { ...process.env, FAKE_AGY_LOG: logFile },
+    })
+    const headers = { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_compact_only" }
+    const lm = new AgyLanguageModel("gemini-4-hydrogen", runtime)
+    await lm.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }], headers } as any)
+    await runtime.compact({ sessionID: "ses_compact_only", model: "gemini-4-hydrogen" })
+    const checkpoint = "<conversation-checkpoint>\n<summary>\nplaceholder summary\n</summary>\n\n<recent-context>\n[User]: hi\n\n[Assistant]: ok\n</recent-context>\n</conversation-checkpoint>"
+    await lm.doGenerate({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "user", content: [{ type: "text", text: "next" }] },
+      ],
+      headers,
+    } as any)
+    const prompts = (readEvents() as any[]).filter((e) => e.method === "session/prompt")
+    expect(prompts.at(-1).prompt).toEqual([{ type: "text", text: "next" }])
+    await runtime.close()
+  })
 })
 
 describe("side requests without agy (#2)", () => {

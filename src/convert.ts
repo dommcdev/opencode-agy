@@ -53,6 +53,8 @@ export function messages(prompt: LanguageModelV3Prompt, tags: boolean): ContentB
   for (const message of prompt) {
     // opencode's harness system prompt is never sent; agy uses its own.
     if (message.role === "system") continue
+    // A checkpoint with nothing left to send
+    if (message.content.length === 0) continue
     if (tags) blocks.push({ type: "text", text: `<${message.role}>` })
     for (const part of message.content as any[]) {
       if (part.type === "text") blocks.push({ type: "text", text: part.text })
@@ -91,21 +93,34 @@ function merge(blocks: ContentBlock[]) {
 const CHECKPOINT = /<conversation-checkpoint>[\s\S]*?<\/conversation-checkpoint>\n?/
 const RECENT = /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/
 
+/** Where opencode's compaction checkpoint message is (it opens the history after a compaction), or -1. */
+export function checkpointIndex(prompt: LanguageModelV3Prompt) {
+  return prompt.findIndex(
+    (message) =>
+      message.role === "user" && message.content.some((part) => part.type === "text" && CHECKPOINT.test(part.text)),
+  )
+}
+
 /**
  * After agy compacted, opencode resends its own checkpoint (a placeholder summary and the recent messages). agy already
- * holds its real summary, so only the user's messages after the last reply agy wrote are kept.
+ * holds its real summary, so the checkpoint is reduced to the user's messages after the last reply agy wrote.
+ * Messages after the checkpoint, such as turns another provider answered, are untouched.
  */
-export function unwrapCheckpoint(blocks: ContentBlock[]): ContentBlock[] {
-  return blocks.flatMap((block) => {
-    if (block.type !== "text" || !CHECKPOINT.test(block.text)) return [block]
-    const text = block.text.replace(CHECKPOINT, (checkpoint) => {
-      const recent = RECENT.exec(checkpoint)?.[1] ?? ""
-      const entries = recent.split(/^(?=\[[^\]\n]+\]: )/m)
-      const last = entries.findLastIndex((entry) => !entry.startsWith("[User]: "))
-      const user = entries.slice(last + 1).map((entry) => entry.slice("[User]: ".length).trim())
-      return user.length ? `${user.join("\n\n")}\n` : ""
+export function unwrapCheckpoint(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
+  return prompt.map((message) => {
+    if (message.role !== "user") return message
+    const content = message.content.flatMap((part) => {
+      if (part.type !== "text" || !CHECKPOINT.test(part.text)) return [part]
+      const text = part.text.replace(CHECKPOINT, (checkpoint) => {
+        const recent = RECENT.exec(checkpoint)?.[1] ?? ""
+        const entries = recent.split(/^(?=\[[^\]\n]+\]: )/m)
+        const last = entries.findLastIndex((entry) => !entry.startsWith("[User]: "))
+        const user = entries.slice(last + 1).map((entry) => entry.slice("[User]: ".length).trim())
+        return user.length ? `${user.join("\n\n")}\n` : ""
+      })
+      return text.trim() ? [{ ...part, text }] : []
     })
-    return text.trim() ? [{ type: "text" as const, text }] : []
+    return { ...message, content }
   })
 }
 

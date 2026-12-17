@@ -482,9 +482,11 @@ export class Runtime {
    */
   private unseen(prompt: LanguageModelV3Prompt, groups: Fingerprint.Group[], record: SessionRecord | undefined) {
     if (!record || record.history.length === 0) return undefined
-    // After a compaction agy ran itself, opencode's summary replaces the history agy already holds. Only the
-    // trailing user input is new.
+    // After a compaction agy ran itself, opencode's checkpoint replaces the history agy already holds. Everything
+    // from the checkpoint on is new: the user input it kept, and turns another provider answered since.
     if (record.compacted) {
+      const checkpoint = Convert.checkpointIndex(prompt)
+      if (checkpoint >= 0) return checkpoint
       const last = groups.at(-1)
       return last && last.role === "user" ? last.start : prompt.length
     }
@@ -556,9 +558,9 @@ export class Runtime {
     if (entry.record?.acpID !== live.acpID) start = 0
     if (live.turn && !live.turn.ended) await this.cancelTurn(live)
 
-    let content = Convert.catchUp(request.prompt, start ?? 0)
-    // agy already holds its own summary, so opencode's checkpoint after a compaction is reduced to the user's message.
-    if (entry.record?.compacted && entry.record.acpID === live.acpID) content = Convert.unwrapCheckpoint(content)
+    // agy already holds its own summary, so opencode's checkpoint after a compaction is reduced to the user's messages.
+    const compacted = entry.record?.compacted && entry.record.acpID === live.acpID
+    let content = Convert.catchUp(compacted ? Convert.unwrapCheckpoint(request.prompt) : request.prompt, start ?? 0)
     if (content.length === 0) content = [{ type: "text", text: "Continue." }]
     this.options.log?.(
       `${sessionID} → agy ${live.acpID}: ${start ? "continue" : "fresh"}, sending ${content.length} block(s), ${JSON.stringify(content).length} chars`,
