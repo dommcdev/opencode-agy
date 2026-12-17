@@ -64,7 +64,9 @@ Each OpenCode session maps to one ACP session in an `agy acp` process that runs 
   OpenCode's per-request `<system-reminder>`s (Plan mode, for example) don't count as history changes. If
   the history changes under it (edit, undo, or a switch from another provider), agy starts a new session that gets the
   kept conversation once, inside a `<conversation-checkpoint>`, because agy can't rewind. A plugin or server
-  restart resumes the same agy session with `session/resume`.
+  restart resumes the same agy session with `session/resume`. Switching to another provider and back (or between agy
+  models) keeps the same agy session: agy gets only the turns it missed, and recognises its own earlier replies by
+  their content even when OpenCode drops their metadata for a different model.
 - **Compaction runs in agy.** OpenCode's `/compact` runs agy's own `/compact` in the same agy session, so the
   conversation is not sent to a separate summary request and agy's prompt cache carries on. agy also compacts on its
   own before its context fills.

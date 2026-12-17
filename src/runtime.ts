@@ -53,6 +53,22 @@ interface SessionRecord {
   history: string[]
   // agy compacted this session for an opencode compaction, so opencode's rewritten history is not a change.
   compacted?: boolean
+  // What agy's latest reply held. opencode only replays the `agy.session` tag to the model that wrote the reply, so
+  // after a model switch the reply is recognised by its content instead.
+  reply?: Reply
+}
+
+interface Reply {
+  // Hash of the reply's text with whitespace removed
+  text?: string
+  // Tool calls shown in opencode (agy's own and bridged opencode tools); opencode keeps their ids on every model
+  calls: string[]
+}
+
+/** Hash of an assistant reply's text, ignoring whitespace differences in how opencode stores its blocks. */
+function replyText(text: string) {
+  const compact = text.replace(/\s+/g, "")
+  return compact ? Fingerprint.hash(compact) : undefined
 }
 
 /** An MCP server in ACP's `session/new` format. */
@@ -477,19 +493,49 @@ export class Runtime {
       matched++
     if (matched < record.history.length) return undefined
     // Replies this ACP session wrote are already in agy's history.
-    while (matched < groups.length && groups[matched]!.role === "assistant" && this.ours(prompt, groups[matched]!, record.acpID))
+    while (matched < groups.length && groups[matched]!.role === "assistant" && this.ours(prompt, groups[matched]!, record))
       matched++
     // Everything after the last seen group is new, including messages without a fingerprint such as reminders.
     return matched > 0 ? groups[matched - 1]!.end : 0
   }
 
-  // Assistant messages carry the ACP session that wrote them in their provider metadata.
-  private ours(prompt: LanguageModelV3Prompt, group: Fingerprint.Group, acpID: string) {
+  // Assistant messages carry the ACP session that wrote them in their provider metadata when replayed to the same
+  // model. On another model (an agy model switch) the metadata is dropped, so the recorded reply is matched instead.
+  private ours(prompt: LanguageModelV3Prompt, group: Fingerprint.Group, record: SessionRecord) {
+    const calls = new Set(record.reply?.calls ?? [])
+    let text = ""
     for (const message of prompt.slice(group.start, group.end)) {
       if (message.role !== "assistant") continue
-      for (const part of message.content as any[]) if (part.providerOptions?.[PROVIDER_ID]?.session === acpID) return true
+      for (const part of message.content as any[]) {
+        if (part.providerOptions?.[PROVIDER_ID]?.session === record.acpID) return true
+        if (part.type === "tool-call" && calls.has(part.toolCallId)) return true
+        if (part.type === "text") text += part.text
+      }
     }
-    return false
+    const hash = replyText(text)
+    return hash !== undefined && hash === record.reply?.text
+  }
+
+  /** Reads a turn and records what agy's reply held, so it is recognised later even without its metadata. */
+  private async readReply(entry: Entry, live: Live, request: Request) {
+    let text = ""
+    const calls: string[] = []
+    const emit = request.emit
+    try {
+      await this.readTurn(live, {
+        ...request,
+        emit: (part) => {
+          if (part.type === "text-delta") text += part.delta
+          if (part.type === "tool-call") calls.push(part.toolCallId)
+          emit(part)
+        },
+      })
+    } finally {
+      if (entry.record?.acpID === live.acpID) {
+        entry.record = { ...entry.record, reply: { text: replyText(text), calls } }
+        await this.options.storage.set(`sessions/${request.sessionID}`, entry.record).catch(() => {})
+      }
+    }
   }
 
   private async primary(entry: Entry, request: Request) {
@@ -520,7 +566,7 @@ export class Runtime {
     entry.record = { acpID: live.acpID, history: groups.map((group) => group.hash) }
     await this.options.storage.set(`sessions/${sessionID}`, entry.record).catch(() => {})
     this.startTurn(live, content)
-    await this.readTurn(live, request)
+    await this.readReply(entry, live, request)
   }
 
   /**
@@ -546,7 +592,7 @@ export class Runtime {
     live.agent = request.agent
     entry.record = { acpID: live.acpID, history: groups.map((group) => group.hash) }
     await this.options.storage.set(`sessions/${request.sessionID}`, entry.record).catch(() => {})
-    await this.readTurn(live, request)
+    await this.readReply(entry, live, request)
     return true
   }
 

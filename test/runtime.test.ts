@@ -38,7 +38,7 @@ process.stdin.on("data", (chunk) => {
     if (!line) continue
     const msg = JSON.parse(line)
     if (msg.id === undefined) continue
-    log({ event: "rpc", method: msg.method })
+    log({ event: "rpc", method: msg.method, ...(msg.method === "session/prompt" ? { prompt: msg.params.prompt } : {}) })
     switch (msg.method) {
       case "initialize":
         send({
@@ -198,6 +198,43 @@ describe("idle process lifecycle (#1)", () => {
     expect(events.filter((e) => e.event === "spawn")).toHaveLength(2)
     expect(events.some((e) => e.event === "rpc" && e.method === "session/resume")).toBe(true)
 
+    await runtime.close()
+  })
+})
+
+describe("model switches", () => {
+  test("agy recognises its own reply without its metadata after a switch to another model and back", async () => {
+    writeFileSync(logFile, "")
+    const store = new Map<string, any>()
+    const runtime = new Runtime({
+      directory: workdir,
+      storage: { get: async (k) => store.get(k), set: async (k, v) => void store.set(k, v) },
+      executable: () => fakeAgy,
+      ask: async () => true,
+      bridge: false,
+      env: { ...process.env, FAKE_AGY_LOG: logFile },
+    })
+    const headers = { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_switch" }
+    const prompt: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+    await new AgyLanguageModel("gemini-4-hydrogen", runtime).doGenerate({ prompt, headers } as any)
+
+    // Another provider answered a turn, then the user picked a different agy model. opencode replays agy's reply
+    // without its provider metadata because the model changed.
+    prompt.push(
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [{ type: "text", text: "what about claude" }] },
+      { role: "assistant", content: [{ type: "text", text: "claude says hi" }] },
+      { role: "user", content: [{ type: "text", text: "back to agy" }] },
+    )
+    await new AgyLanguageModel("claude-sonnet", runtime).doGenerate({ prompt, headers } as any)
+
+    const events = readEvents() as any[]
+    expect(events.filter((e) => e.method === "session/new")).toHaveLength(1)
+    const sent = JSON.stringify(events.filter((e) => e.method === "session/prompt").at(-1).prompt)
+    expect(sent).toContain("claude says hi")
+    expect(sent).toContain("back to agy")
+    // agy's own reply is not resent
+    expect(sent).not.toContain("<assistant>\\nok")
     await runtime.close()
   })
 })
